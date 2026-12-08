@@ -21,7 +21,7 @@ A comprehensive floating-point performance benchmark suite that automatically de
   - Multi-threaded with OpenMP
   - Vectorized operations with AVX2/FMA
   - GPU compute with OpenCL (if available)
-- 🎨 **CLI Output**: Rich terminal interface with tables, a status spinner, and colors when `rich` is installed
+- 🎨 **CLI Output**: Tables, color, and box drawing, drawn by the runner with the Python standard library
 - 🌐 **Cross-Platform**: Linux, macOS, and WSL. Windows needs a POSIX environment; native MSVC is not supported yet
 - 📊 **Comprehensive Results**: Detailed performance analysis with speedup calculations
 
@@ -54,18 +54,12 @@ python3 benchmark_runner.py --build
 ### Essential
 - GCC or Clang
 - Make
-- Python 3
+- Python 3. The runner uses the standard library only, so there is nothing to install with pip.
 
-### Optional (for enhanced features)
-- OpenMP support (`libgomp-dev` on Ubuntu)
-- Python packages: `rich` (tables and color), `psutil` (core and memory counts), `click` (`--help`)
+### Optional
+- OpenMP (`libgomp-dev` on Ubuntu) for the multi-thread kernels
 
-Install Python dependencies:
-```bash
-pip3 install rich click psutil
-# or
-make install-deps
-```
+Color is on when stdout is a terminal. `NO_COLOR=1` prints the same tables without ANSI codes. `make install-deps` only reminds you that no Python packages are required.
 
 ## Benchmark Types
 
@@ -90,7 +84,7 @@ The benchmark automatically adapts to your system:
 
 - **No OpenMP, or AVX2/FMA will not run**: `vectorized_benchmark` is left out. `basic_benchmark` is always built. The AVX probe is skipped on non-x86 hosts.
 - **No OpenCL header, library, or platform**: `gpu_benchmark` is left out and `make` still succeeds.
-- **No `rich`**: plain text tables. **No `psutil`**: the CPU model still comes from `/proc/cpuinfo` on Linux, and the core count falls back to `os.cpu_count()`. **No `click`**: `--verbose` and `--build` still work.
+- **Plain output**: a pipe, `TERM=dumb`, or `NO_COLOR=1` prints the same tables without color. CPU, core count, and memory come from `/proc` on Linux and `sysctl` on macOS.
 
 ## Expected Performance
 
@@ -113,7 +107,7 @@ Sisu-FLOPS-benchmark/
 │   ├── vectorized_benchmark.c # Scalar and AVX2, serial and OpenMP
 │   ├── gpu_benchmark.c        # OpenCL FP32
 │   └── probes/                # Compile-and-run feature probes
-├── benchmark_runner.py        # Python CLI wrapper
+├── benchmark_runner.py        # CLI wrapper, standard library only
 ├── docs/
 │   └── screenshot.png         # CLI screenshot used above
 ├── Makefile                   # Build system
@@ -164,10 +158,8 @@ sudo apt install opencl-headers ocl-icd-opencl-dev
 sudo apt install intel-opencl-icd
 ```
 
-### Python Packages Missing
-```bash
-pip3 install --user rich click psutil
-```
+### Plain text instead of color
+Nothing from pip is required. Color follows the terminal. A pipe, `TERM=dumb`, or `NO_COLOR=1` prints the same tables without ANSI codes.
 
 ## Understanding Results
 
@@ -202,20 +194,13 @@ Against the scalar kernel: 15.1x
    cd Sisu-FLOPS-benchmark
    ```
 
-2. **Install Python packages**
-   ```bash
-   pip3 install click rich psutil
-   # or
-   make install-deps
-   ```
-
-   `rich` and `psutil` improve the tables and the system summary. `click` adds `--help`. The runner still starts without them.
-
-3. **Build and run**
+2. **Build and run**
    ```bash
    make
    python3 benchmark_runner.py
    ```
+
+   `make install-deps` only prints a reminder that no Python packages are required.
 
 ## 🎯 Benchmarks Explained
 
@@ -238,7 +223,7 @@ Against the scalar kernel: 15.1x
 - GCC 9+ (for best optimization)
 - CPU with AVX2 support (2013+)
 - OpenMP support
-- Python 3.7+ with `rich`, `click`, `psutil`
+- Python 3.7+
 
 ### Optional
 - OpenCL 1.2+ runtime and headers
@@ -277,13 +262,12 @@ The scale is `0.999999` and each addend is `seed * (1 - scale)`, so the accumula
 
 ## 📝 Credits
 
-This benchmark suite was created with the assistance of:
-- **[Warp Terminal](https://www.warp.dev/)** - The AI-powered terminal that made development seamless
-- **Claude 3.5 Sonnet** - AI assistance for code generation and optimization
-- **cpknight** - Project creator and maintainer
+**cpknight** created the suite and maintains it.
 
-Special thanks to the open-source community for the foundational libraries:
+The first version was written with [Warp](https://www.warp.dev/) and Claude 3.5 Sonnet. The finite-FMA kernels, per-kernel results, and feature probes were written with Grok (xAI).
+
+Libraries the benchmarks sit on:
+
 - **OpenMP** for multi-threading
-- **Intel Intrinsics** for vectorization
+- **Intel Intrinsics** for AVX2
 - **OpenCL** for GPU compute
-- **Rich** for beautiful terminal output

@@ -1,43 +1,28 @@
 #!/usr/bin/env python3
-"""Command-line runner for the Sisu FLOPS benchmarks."""
+"""Command-line runner for the Sisu FLOPS benchmarks.
 
+Tables, color, and box drawing use only the Python standard library.
+"""
+
+import argparse
 import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
+import threading
+import unicodedata
 from pathlib import Path
-from typing import Dict, List, Optional
-
-try:
-    from rich.console import Console
-    from rich.panel import Panel
-    from rich.table import Table
-    from rich.text import Text
-    from rich import box
-    RICH_AVAILABLE = True
-except ImportError:
-    RICH_AVAILABLE = False
-
-try:
-    import click
-    CLICK_AVAILABLE = True
-except ImportError:
-    CLICK_AVAILABLE = False
-
-try:
-    import psutil
-    PSUTIL_AVAILABLE = True
-except ImportError:
-    PSUTIL_AVAILABLE = False
-
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 RESULT_RE = re.compile(
     r"^RESULT\s+name=(\S+)\s+precision=(fp32|fp64)\s+threads=(\d+)\s+"
     r"time_s=([0-9.eE+-]+)\s+mflops=([0-9.eE+-]+)\s*$",
     re.MULTILINE,
 )
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 LABELS = {
     "basic": "Basic",
@@ -55,278 +40,257 @@ EXECUTABLES = (
     ("gpu", "gpu_benchmark", "OpenCL FP32, GPU when one is present"),
 )
 
+STYLES = {
+    "bold": "1",
+    "dim": "2",
+    "italic": "3",
+    "red": "31",
+    "green": "32",
+    "yellow": "33",
+    "blue": "34",
+    "magenta": "35",
+    "cyan": "36",
+    "white": "37",
+}
 
-class BenchmarkRunner:
-    def __init__(self, root: Path):
-        self.root = root
-        self.console = Console() if RICH_AVAILABLE else None
-        self.results = {}
-        self.capabilities = self._load_capabilities()
+LIGHT = {
+    "tl": "╭", "tr": "╮", "bl": "╰", "br": "╯",
+    "h": "─", "v": "│", "lj": "├", "rj": "┤",
+    "tj": "┬", "bj": "┴", "x": "┼",
+}
+HEAVY = {
+    "tl": "┏", "tr": "┓", "bl": "┗", "br": "┛",
+    "h": "━", "v": "┃", "lj": "┣", "rj": "┫",
+    "tj": "┳", "bj": "┻", "x": "╋",
+}
 
-    def _load_capabilities(self) -> Dict:
-        path = self.root / "capabilities.json"
-        if not path.exists():
-            subprocess.run(["make", "capabilities.json"], cwd=self.root)
-        features = {
-            "openmp": False,
-            "avx2": False,
-            "fma": False,
-            "opencl": False,
-            "native": False,
-        }
-        if not path.exists():
-            return {
-                "cpu_info": self._cpu_info(),
-                "memory_info": self._memory_info(),
-                "benchmarks": self._find_benchmarks(),
-                "features": features,
-            }
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"Could not read {path}: {exc}")
-            data = {}
-        for key in features:
-            features[key] = bool(data.get(key))
-        return {
-            "cpu_info": self._cpu_info(),
-            "memory_info": self._memory_info(),
-            "benchmarks": self._find_benchmarks(),
-            "features": features,
-            "cc": data.get("cc", ""),
-        }
+Cell = Union[str, List[Tuple[str, Tuple[str, ...]]]]
 
-    def _cpu_info(self) -> Dict:
-        info = {
-            "model": "Unknown",
-            "cores": os.cpu_count() or 1,
-            "threads": os.cpu_count() or 1,
-        }
-        try:
-            for line in Path("/proc/cpuinfo").read_text().splitlines():
-                if line.startswith("model name"):
-                    info["model"] = line.split(":", 1)[1].strip()
-                    break
-        except OSError:
-            pass
-        if PSUTIL_AVAILABLE:
-            try:
-                info["cores"] = psutil.cpu_count(logical=False) or info["cores"]
-                info["threads"] = psutil.cpu_count(logical=True) or info["threads"]
-            except Exception:
-                pass
-        return info
 
-    def _memory_info(self) -> Dict:
-        info = {"total_gb": "Unknown"}
-        if PSUTIL_AVAILABLE:
-            try:
-                info["total_gb"] = f"{psutil.virtual_memory().total / (1024 ** 3):.1f}"
-            except Exception:
-                pass
-        return info
+def visible_width(text: str) -> int:
+    plain = ANSI_RE.sub("", text)
+    width = 0
+    for ch in plain:
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
 
-    def _find_benchmarks(self) -> Dict:
-        found = {}
-        for name, filename, description in EXECUTABLES:
-            path = self.root / filename
-            found[name] = {
-                "available": path.is_file(),
-                "path": str(path),
-                "executable": os.access(path, os.X_OK) if path.exists() else False,
-                "description": description,
-            }
-        return found
 
-    def _run_executable(self, path: str) -> Dict:
-        try:
-            completed = subprocess.run(
-                [path],
-                capture_output=True,
-                text=True,
-                timeout=180,
-                cwd=self.root,
+def _want_color(stream) -> bool:
+    if os.environ.get("NO_COLOR") is not None and not os.environ.get("FORCE_COLOR"):
+        return False
+    if os.environ.get("FORCE_COLOR") or os.environ.get("CLICOLOR_FORCE"):
+        return True
+    if os.environ.get("TERM", "") == "dumb":
+        return False
+    return hasattr(stream, "isatty") and stream.isatty()
+
+
+class Screen:
+    def __init__(self, out=None):
+        self.out = out or sys.stdout
+        self.color = _want_color(self.out)
+        self.width = max(40, shutil.get_terminal_size(fallback=(100, 24)).columns)
+
+    def paint(self, text: str, *names: str) -> str:
+        if not self.color or not text or not names:
+            return text
+        code = ";".join(STYLES[name] for name in names)
+        return f"\033[{code}m{text}\033[0m"
+
+    def write(self, text: str) -> None:
+        self.out.write(text)
+        self.out.flush()
+
+    def panel(self, lines: Sequence[str], border: str = "blue", title: str = "", pad: Tuple[int, int] = (1, 2)) -> None:
+        pad_y, pad_x = pad
+        content_w = max((visible_width(line) for line in lines), default=0)
+        inner = content_w + pad_x * 2
+        if title:
+            inner = max(inner, visible_width(title) + 4)
+        parts = [self._rule(LIGHT["tl"], LIGHT["h"], LIGHT["tr"], inner, border, title)]
+        blank = self.paint(LIGHT["v"], border) + " " * inner + self.paint(LIGHT["v"], border)
+        parts.extend([blank] * pad_y)
+        for line in lines:
+            gap = inner - pad_x - visible_width(line)
+            parts.append(
+                self.paint(LIGHT["v"], border)
+                + " " * pad_x
+                + line
+                + " " * max(0, gap)
+                + self.paint(LIGHT["v"], border)
             )
-        except subprocess.TimeoutExpired:
-            return {"success": False, "error": "Benchmark timed out after 180 seconds", "output": ""}
-        except OSError as exc:
-            return {"success": False, "error": str(exc), "output": ""}
+        parts.extend([blank] * pad_y)
+        parts.append(self._rule(LIGHT["bl"], LIGHT["h"], LIGHT["br"], inner, border, ""))
+        self.write("\n".join(parts) + "\n")
 
-        rows = parse_results(completed.stdout)
-        if completed.returncode != 0 or not rows:
-            error = completed.stderr.strip() or completed.stdout.strip() or f"exit {completed.returncode}"
-            return {"success": False, "error": error, "output": completed.stdout, "rows": rows}
-        return {"success": True, "output": completed.stdout, "rows": rows}
+    def _rule(self, left: str, mid: str, right: str, inner: int, border: str, title: str) -> str:
+        if not title:
+            return self.paint(left + mid * inner + right, border)
+        label_w = visible_width(title) + 2
+        dashes = max(0, inner - label_w)
+        left_n = dashes // 2
+        right_n = dashes - left_n
+        return (
+            self.paint(left + mid * left_n, border)
+            + " "
+            + self.paint(title, "bold")
+            + " "
+            + self.paint(mid * right_n + right, border)
+        )
 
-    def _print_header(self):
-        if RICH_AVAILABLE:
-            title = Text("FLOPS Benchmark Suite", style="bold magenta")
-            subtitle = Text("Finite FP64 and FP32 throughput", style="dim")
-            self.console.print(Panel.fit(f"{title}\n{subtitle}", border_style="blue", padding=(1, 2)))
-        else:
-            print("=" * 60)
-            print("FLOPS Benchmark Suite")
-            print("Finite FP64 and FP32 throughput")
-            print("=" * 60)
-
-    def _print_system_info(self):
-        cpu = self.capabilities["cpu_info"]
-        mem = self.capabilities["memory_info"]
-        features = self.capabilities["features"]
-        if RICH_AVAILABLE:
-            table = Table(title="System Information", box=box.ROUNDED)
-            table.add_column("Component", style="cyan", width=20)
-            table.add_column("Details", style="white")
-            table.add_row("CPU Model", cpu["model"])
-            table.add_row("CPU", f"{cpu['cores']} cores, {cpu['threads']} hardware threads")
-            table.add_row("Memory", f"{mem['total_gb']} GB")
-            table.add_row("Platform", f"{platform.system()} {platform.release()}")
-            flags = []
-            for name, enabled in features.items():
-                color = "green" if enabled else "red"
-                mark = "✓" if enabled else "✗"
-                flags.append(f"[{color}]{mark}[/{color}] {name.upper()}")
-            table.add_row("Features", " ".join(flags))
-            self.console.print(table)
-        else:
-            print("\n=== System Information ===")
-            print(f"CPU Model: {cpu['model']}")
-            print(f"CPU: {cpu['cores']} cores, {cpu['threads']} hardware threads")
-            print(f"Memory: {mem['total_gb']} GB")
-            print(f"Platform: {platform.system()} {platform.release()}")
-            flags = [f"{'✓' if on else '✗'} {name.upper()}" for name, on in features.items()]
-            print("Features: " + " ".join(flags))
-
-    def _print_benchmark_status(self):
-        benchmarks = self.capabilities["benchmarks"]
-        if RICH_AVAILABLE:
-            table = Table(title="Available Benchmarks", box=box.ROUNDED)
-            table.add_column("Benchmark", style="cyan", width=25)
-            table.add_column("Status", style="white", width=18)
-            table.add_column("Description", style="dim")
-            for name, info in benchmarks.items():
-                if info["available"] and info["executable"]:
-                    status = "[green]✓ Ready[/green]"
-                elif info["available"]:
-                    status = "[yellow]Not executable[/yellow]"
-                else:
-                    status = "[red]✗ Missing[/red]"
-                table.add_row(name.title(), status, info["description"])
-            self.console.print(table)
-        else:
-            print("\n=== Available Benchmarks ===")
-            for name, info in benchmarks.items():
-                if info["available"] and info["executable"]:
-                    status = "ready"
-                elif info["available"]:
-                    status = "not executable"
-                else:
-                    status = "missing"
-                print(f"  {name.title()}: {status} - {info['description']}")
-
-    def run_benchmarks(self, verbose: bool = False) -> int:
-        self._print_header()
-        self._print_system_info()
-        self._print_benchmark_status()
-
-        ready = [
-            (name, info)
-            for name, info in self.capabilities["benchmarks"].items()
-            if info["available"] and info["executable"]
-        ]
-        if not ready:
-            message = "No benchmarks available to run. Run 'make' first."
-            if RICH_AVAILABLE:
-                self.console.print(f"\n[red]{message}[/red]")
-            else:
-                print(f"\n{message}")
-            return 1
-
-        if RICH_AVAILABLE:
-            self.console.print(f"\nRunning {len(ready)} benchmark executable(s)...\n")
-        else:
-            print(f"\nRunning {len(ready)} benchmark executable(s)...\n")
-
-        rows: List[Dict] = []
-        failed = False
-        for name, info in ready:
-            if RICH_AVAILABLE:
-                with self.console.status(f"[bold green]Running {name}...", spinner="dots"):
-                    result = self._run_executable(info["path"])
-            else:
-                print(f"Running {name}...")
-                result = self._run_executable(info["path"])
-
-            self.results[name] = result
-            if result["success"]:
-                rows.extend(result["rows"])
-                if verbose:
-                    note = f"{name} completed"
-                    if RICH_AVAILABLE:
-                        self.console.print(f"[green]✓[/green] {note}")
+    def table(
+        self,
+        title: str,
+        headers: Sequence[str],
+        rows: Sequence[Sequence[Cell]],
+        styles: Sequence[Tuple[str, ...]],
+        heavy: bool = False,
+        wrap: Optional[Sequence[int]] = None,
+    ) -> None:
+        box = HEAVY if heavy else LIGHT
+        wrap_at = set(wrap or ())
+        plain_rows = [[_cell_plain(cell) for cell in row] for row in rows]
+        widths = [visible_width(header) for header in headers]
+        for row in plain_rows:
+            for index, text in enumerate(row):
+                if index not in wrap_at:
+                    widths[index] = max(widths[index], visible_width(text))
+        self._fit_wrapped(widths, wrap_at, plain_rows)
+        rendered = []
+        for row in rows:
+            height = 1
+            wrapped: List[List[str]] = []
+            for index, cell in enumerate(row):
+                lines = _wrap_cell(cell, widths[index] if index in wrap_at else None)
+                wrapped.append(lines)
+                height = max(height, len(lines))
+            block = []
+            for line_index in range(height):
+                painted = []
+                for index, lines in enumerate(wrapped):
+                    source = row[index]
+                    text = lines[line_index] if line_index < len(lines) else ""
+                    if isinstance(source, list):
+                        painted.append(self._paint_segments(source) if line_index == 0 else "")
                     else:
-                        print(f"✓ {note}")
-            else:
-                failed = True
-                if RICH_AVAILABLE:
-                    self.console.print(f"[red]✗[/red] {name} failed: {result['error']}")
-                else:
-                    print(f"✗ {name} failed: {result['error']}")
+                        painted.append(self.paint(text, *styles[index]) if styles[index] else text)
+                block.append(self._row(box, widths, painted))
+            rendered.append(block)
 
-        self._display_results(rows)
-        if verbose:
-            self._display_detailed_output()
-        return 1 if failed or not rows else 0
+        full = self._row_width(box, widths)
+        if title:
+            gap = max(0, full - visible_width(title))
+            self.write(" " * (gap // 2) + self.paint(title, "italic") + "\n")
+        self.write(self._join(box, widths, "tl", "h", "tj", "tr") + "\n")
+        self.write(self._row(box, widths, [self.paint(header, "bold") for header in headers]) + "\n")
+        self.write(self._join(box, widths, "lj", "h", "x", "rj") + "\n")
+        for block in rendered:
+            for line in block:
+                self.write(line + "\n")
+        self.write(self._join(box, widths, "bl", "h", "bj", "br") + "\n")
 
-    def _display_results(self, rows: List[Dict]):
-        if not rows:
+    def _fit_wrapped(self, widths: List[int], wrap_at: set, plain_rows: List[List[str]]) -> None:
+        if not wrap_at:
             return
-        baseline = _fp64_baseline(rows)
+        overhead = 1 + len(widths) + sum(2 for _ in widths)
+        budget = self.width - overhead - sum(widths[i] for i in range(len(widths)) if i not in wrap_at)
+        if budget <= 0:
+            return
+        natural = []
+        for index in sorted(wrap_at):
+            longest = max((visible_width(row[index]) for row in plain_rows), default=0)
+            longest = max(longest, widths[index])
+            natural.append(longest)
+        extra = sum(natural)
+        if extra <= budget:
+            for index, size in zip(sorted(wrap_at), natural):
+                widths[index] = size
+            return
+        share = max(12, budget // len(wrap_at))
+        for index in wrap_at:
+            widths[index] = max(widths[index], min(share, max((visible_width(row[index]) for row in plain_rows), default=0)))
 
-        if RICH_AVAILABLE:
-            table = Table(title="Benchmark Results", box=box.HEAVY_EDGE)
-            table.add_column("Benchmark", style="cyan", width=16)
-            table.add_column("Precision", style="white", width=10)
-            table.add_column("Performance", style="white", width=18)
-            table.add_column("Vs scalar", style="yellow", width=12)
-            table.add_column("Duration", style="dim", width=10)
-            for row in rows:
-                table.add_row(
-                    LABELS.get(row["name"], row["name"]),
-                    row["precision"],
-                    _format_rate(row["mflops"]),
-                    _relative(row, rows, baseline),
-                    f"{row['time_s']:.3f}s",
-                )
-            self.console.print(table)
-            self.console.print(Panel(_summary_text(rows, baseline), title="Summary", border_style="green"))
-        else:
-            print("\n=== Benchmark Results ===")
-            print(f"{'Benchmark':<16} {'Precision':<10} {'Performance':<18} {'Vs scalar':<12} {'Duration':<10}")
-            print("-" * 70)
-            for row in rows:
-                print(
-                    f"{LABELS.get(row['name'], row['name']):<16} "
-                    f"{row['precision']:<10} {_format_rate(row['mflops']):<18} "
-                    f"{_relative(row, rows, baseline):<12} {row['time_s']:.3f}s"
-                )
-            print()
-            print(_summary_text(rows, baseline))
+    def _paint_segments(self, segments: List[Tuple[str, Tuple[str, ...]]]) -> str:
+        return "".join(self.paint(text, *style) if style else text for text, style in segments)
 
-    def _display_detailed_output(self):
-        if RICH_AVAILABLE:
-            self.console.print("\n[bold]Detailed benchmark output[/bold]")
+    def _row(self, box: Dict[str, str], widths: List[int], cells: Sequence[str]) -> str:
+        parts = [box["v"]]
+        for width, cell in zip(widths, cells):
+            gap = width - visible_width(cell)
+            parts.append(" " + cell + " " * (max(0, gap) + 1))
+            parts.append(box["v"])
+        return "".join(parts)
+
+    def _join(self, box: Dict[str, str], widths: List[int], left: str, mid: str, cross: str, right: str) -> str:
+        pieces = [box[left]]
+        for index, width in enumerate(widths):
+            pieces.append(box[mid] * (width + 2))
+            pieces.append(box[right] if index == len(widths) - 1 else box[cross])
+        return "".join(pieces)
+
+    def _row_width(self, box: Dict[str, str], widths: List[int]) -> int:
+        return visible_width(self._join(box, widths, "tl", "h", "tj", "tr"))
+
+
+def _cell_plain(cell: Cell) -> str:
+    if isinstance(cell, str):
+        return cell
+    return "".join(text for text, _style in cell)
+
+
+def _wrap_cell(cell: Cell, width: Optional[int]) -> List[str]:
+    text = _cell_plain(cell)
+    if width is None or visible_width(text) <= width:
+        return [text]
+    words = text.split()
+    if not words:
+        return [""]
+    lines: List[str] = []
+    current = words[0]
+    for word in words[1:]:
+        if visible_width(current) + 1 + visible_width(word) <= width:
+            current += " " + word
         else:
-            print("\n=== Detailed benchmark output ===")
-        for name, result in self.results.items():
-            output = result.get("output") or ""
-            if not output:
-                continue
-            if RICH_AVAILABLE:
-                self.console.print(Panel(output.rstrip(), title=name.title(), border_style="blue"))
-            else:
-                print(f"\n--- {name.title()} ---")
-                print(output.rstrip())
+            lines.append(current)
+            current = word
+    lines.append(current)
+    return lines
+
+
+class Spinner:
+    def __init__(self, screen: Screen, label: str):
+        self.screen = screen
+        self.label = label
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def __enter__(self):
+        isatty = getattr(self.screen.out, "isatty", lambda: False)
+        if not isatty():
+            self.screen.write(f"Running {self.label}...\n")
+            return self
+        self._thread = threading.Thread(target=self._spin, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._thread is None:
+            return False
+        self._stop.set()
+        self._thread.join()
+        self.screen.write("\r\033[K")
+        return False
+
+    def _spin(self) -> None:
+        frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        index = 0
+        while not self._stop.is_set():
+            frame = frames[index % len(frames)]
+            line = self.screen.paint(f"{frame} Running {self.label}...", "bold", "green")
+            self.screen.out.write("\r" + line + "\033[K")
+            self.screen.out.flush()
+            index += 1
+            self._stop.wait(0.08)
 
 
 def parse_results(output: str) -> List[Dict]:
@@ -373,7 +337,7 @@ def _format_rate(mflops: float) -> str:
     return f"{mflops:.2f} MFLOPS"
 
 
-def _summary_text(rows: List[Dict], baseline: Optional[float]) -> str:
+def _summary_lines(rows: List[Dict], baseline: Optional[float]) -> List[str]:
     fp64 = [row for row in rows if row["precision"] == "fp64"]
     fp32 = [row for row in rows if row["precision"] == "fp32"]
     lines = []
@@ -387,27 +351,315 @@ def _summary_text(rows: List[Dict], baseline: Optional[float]) -> str:
         lines.append(
             f"Peak FP32: {_format_rate(best32['mflops'])} ({LABELS.get(best32['name'], best32['name'])})"
         )
-    return "\n".join(lines) if lines else "No results"
+    return lines or ["No results"]
 
 
-def check_dependencies():
-    missing = []
-    if not RICH_AVAILABLE:
-        missing.append("rich")
-    if not PSUTIL_AVAILABLE:
-        missing.append("psutil")
-    if missing:
-        print("Optional packages missing: " + ", ".join(missing))
-        print("Install with: pip3 install --user " + " ".join(missing))
-        print("Continuing with plain text.\n")
+def _sysctl(key: str) -> str:
+    try:
+        out = subprocess.check_output(
+            ["sysctl", "-n", key],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.strip()
 
 
-def main(verbose: bool = False, build: bool = False) -> None:
+def _proc_cpuinfo() -> Optional[Dict]:
+    try:
+        text = Path("/proc/cpuinfo").read_text()
+    except OSError:
+        return None
+    model = ""
+    threads = 0
+    cores = set()
+    block: Dict[str, str] = {}
+
+    def flush(current: Dict[str, str]) -> None:
+        nonlocal threads
+        if "processor" in current:
+            threads += 1
+        phys = current.get("physical id")
+        core = current.get("core id")
+        if phys is not None and core is not None:
+            cores.add((phys, core))
+        elif core is not None:
+            cores.add(("0", core))
+
+    for line in text.splitlines():
+        if not line.strip():
+            if block:
+                flush(block)
+                block = {}
+            continue
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key = key.strip()
+        value = value.strip()
+        if key == "model name" and not model:
+            model = value
+        block[key] = value
+    if block:
+        flush(block)
+    return {"model": model, "threads": threads, "cores": len(cores)}
+
+
+def _memory_gb() -> str:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                kb = float(line.split()[1])
+                return f"{kb / (1024 * 1024):.1f}"
+    except (OSError, ValueError, IndexError):
+        pass
+    memsize = _sysctl("hw.memsize")
+    if memsize.isdigit():
+        return f"{int(memsize) / (1024 ** 3):.1f}"
+    return "Unknown"
+
+
+def _memory_label(total_gb: str) -> str:
+    if total_gb == "Unknown":
+        return "Unknown"
+    return f"{total_gb} GB"
+
+
+class BenchmarkRunner:
+    def __init__(self, root: Path, screen: Optional[Screen] = None):
+        self.root = root
+        self.screen = screen or Screen()
+        self.results = {}
+        self.capabilities = self._load_capabilities()
+
+    def _load_capabilities(self) -> Dict:
+        path = self.root / "capabilities.json"
+        if not path.exists():
+            subprocess.run(["make", "capabilities.json"], cwd=self.root)
+        features = {
+            "openmp": False,
+            "avx2": False,
+            "fma": False,
+            "opencl": False,
+            "native": False,
+        }
+        data: Dict = {}
+        if path.exists():
+            try:
+                data = json.loads(path.read_text())
+            except (OSError, json.JSONDecodeError) as exc:
+                self.screen.write(f"Could not read {path}: {exc}\n")
+                data = {}
+        for key in features:
+            features[key] = bool(data.get(key))
+        return {
+            "cpu_info": self._cpu_info(),
+            "memory_info": {"total_gb": _memory_gb()},
+            "benchmarks": self._find_benchmarks(),
+            "features": features,
+            "cc": data.get("cc", ""),
+        }
+
+    def _cpu_info(self) -> Dict:
+        threads = os.cpu_count() or 1
+        cores = threads
+        model = "Unknown"
+        linux = _proc_cpuinfo()
+        if linux:
+            if linux["model"]:
+                model = linux["model"]
+            if linux["threads"]:
+                threads = linux["threads"]
+            if linux["cores"]:
+                cores = linux["cores"]
+        if model == "Unknown" or platform.system() == "Darwin":
+            brand = _sysctl("machdep.cpu.brand_string")
+            if brand:
+                model = brand
+        if platform.system() == "Darwin":
+            physical = _sysctl("hw.physicalcpu")
+            logical = _sysctl("hw.logicalcpu")
+            if physical.isdigit():
+                cores = int(physical)
+            if logical.isdigit():
+                threads = int(logical)
+        if model == "Unknown":
+            processor = platform.processor()
+            if processor:
+                model = processor
+        return {"model": model, "cores": cores, "threads": threads}
+
+    def _find_benchmarks(self) -> Dict:
+        found = {}
+        for name, filename, description in EXECUTABLES:
+            path = self.root / filename
+            found[name] = {
+                "available": path.is_file(),
+                "path": str(path),
+                "executable": os.access(path, os.X_OK) if path.exists() else False,
+                "description": description,
+            }
+        return found
+
+    def _run_executable(self, path: str) -> Dict:
+        try:
+            completed = subprocess.run(
+                [path],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                cwd=self.root,
+            )
+        except subprocess.TimeoutExpired:
+            return {"success": False, "error": "Benchmark timed out after 180 seconds", "output": ""}
+        except OSError as exc:
+            return {"success": False, "error": str(exc), "output": ""}
+
+        rows = parse_results(completed.stdout)
+        if completed.returncode != 0 or not rows:
+            error = completed.stderr.strip() or completed.stdout.strip() or f"exit {completed.returncode}"
+            return {"success": False, "error": error, "output": completed.stdout, "rows": rows}
+        return {"success": True, "output": completed.stdout, "rows": rows}
+
+    def _print_header(self) -> None:
+        lines = [
+            self.screen.paint("FLOPS Benchmark Suite", "bold"),
+            self.screen.paint("Finite FP64 and FP32 throughput", "dim"),
+        ]
+        self.screen.panel(lines, border="magenta", pad=(1, 2))
+
+    def _feature_cell(self) -> List[Tuple[str, Tuple[str, ...]]]:
+        parts = []
+        items = list(self.capabilities["features"].items())
+        for index, (name, enabled) in enumerate(items):
+            mark = "✓" if enabled else "✗"
+            text = f"{mark} {name.upper()}"
+            if index != len(items) - 1:
+                text += " "
+            parts.append((text, ("green",) if enabled else ("red",)))
+        return parts
+
+    def _print_system_info(self) -> None:
+        cpu = self.capabilities["cpu_info"]
+        mem = self.capabilities["memory_info"]
+        rows = [
+            ["CPU Model", cpu["model"]],
+            ["CPU", f"{cpu['cores']} cores, {cpu['threads']} hardware threads"],
+            ["Memory", _memory_label(mem["total_gb"])],
+            ["Platform", f"{platform.system()} {platform.release()}"],
+            ["Features", self._feature_cell()],
+        ]
+        self.screen.write("\n")
+        self.screen.table(
+            "System Information",
+            ["Component", "Details"],
+            rows,
+            [("cyan",), ("white",)],
+        )
+
+    def _status_cell(self, info: Dict) -> List[Tuple[str, Tuple[str, ...]]]:
+        if info["available"] and info["executable"]:
+            return [("✓ Ready", ("green",))]
+        if info["available"]:
+            return [("Not executable", ("yellow",))]
+        return [("✗ Missing", ("red",))]
+
+    def _print_benchmark_status(self) -> None:
+        rows = []
+        for name, info in self.capabilities["benchmarks"].items():
+            rows.append([name.title(), self._status_cell(info), info["description"]])
+        self.screen.write("\n")
+        self.screen.table(
+            "Available Benchmarks",
+            ["Benchmark", "Status", "Description"],
+            rows,
+            [("cyan",), (), ("dim",)],
+            wrap=(2,),
+        )
+
+    def run_benchmarks(self, verbose: bool = False) -> int:
+        self._print_header()
+        self._print_system_info()
+        self._print_benchmark_status()
+
+        ready = [
+            (name, info)
+            for name, info in self.capabilities["benchmarks"].items()
+            if info["available"] and info["executable"]
+        ]
+        if not ready:
+            self.screen.write("\n" + self.screen.paint("No benchmarks available to run. Run 'make' first.", "red") + "\n")
+            return 1
+
+        self.screen.write(f"\nRunning {len(ready)} benchmark executable(s)...\n\n")
+
+        rows: List[Dict] = []
+        failed = False
+        for name, info in ready:
+            with Spinner(self.screen, name):
+                result = self._run_executable(info["path"])
+            self.results[name] = result
+            if result["success"]:
+                rows.extend(result["rows"])
+                if verbose:
+                    self.screen.write(self.screen.paint("✓", "green") + f" {name} completed\n")
+            else:
+                failed = True
+                self.screen.write(self.screen.paint("✗", "red") + f" {name} failed: {result['error']}\n")
+
+        self._display_results(rows)
+        if verbose:
+            self._display_detailed_output()
+        return 1 if failed or not rows else 0
+
+    def _display_results(self, rows: List[Dict]) -> None:
+        if not rows:
+            return
+        baseline = _fp64_baseline(rows)
+        table_rows = []
+        for row in rows:
+            table_rows.append([
+                LABELS.get(row["name"], row["name"]),
+                row["precision"],
+                _format_rate(row["mflops"]),
+                _relative(row, rows, baseline),
+                f"{row['time_s']:.3f}s",
+            ])
+        self.screen.write("\n")
+        self.screen.table(
+            "Benchmark Results",
+            ["Benchmark", "Precision", "Performance", "Vs scalar", "Duration"],
+            table_rows,
+            [("cyan",), ("white",), ("white",), ("yellow",), ("dim",)],
+            heavy=True,
+        )
+        summary = [self.screen.paint(line, "white") for line in _summary_lines(rows, baseline)]
+        self.screen.write("\n")
+        self.screen.panel(summary, border="green", title="Summary", pad=(0, 1))
+
+    def _display_detailed_output(self) -> None:
+        self.screen.write("\n" + self.screen.paint("Detailed benchmark output", "bold") + "\n")
+        for name, result in self.results.items():
+            output = result.get("output") or ""
+            if not output:
+                continue
+            body = [self.screen.paint(line, "white") for line in output.rstrip().splitlines()]
+            self.screen.write("\n")
+            self.screen.panel(body, border="blue", title=name.title(), pad=(0, 1))
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description="Run the Sisu FLOPS benchmarks and print a results table.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Show raw benchmark output")
+    parser.add_argument("-b", "--build", action="store_true", help="Build benchmarks before running")
+    args = parser.parse_args(argv)
+
     root = Path(__file__).resolve().parent
     os.chdir(root)
-    check_dependencies()
 
-    if build:
+    if args.build:
         print("Building benchmarks...")
         built = subprocess.run(["make", "all"], cwd=root)
         if built.returncode != 0:
@@ -416,20 +668,8 @@ def main(verbose: bool = False, build: bool = False) -> None:
         print("Build successful\n")
 
     runner = BenchmarkRunner(root)
-    sys.exit(runner.run_benchmarks(verbose=verbose))
-
-
-if CLICK_AVAILABLE:
-    main = click.option("--build", "-b", is_flag=True, help="Build benchmarks before running")(main)
-    main = click.option("--verbose", "-v", is_flag=True, help="Show raw benchmark output")(main)
-    main = click.command()(main)
+    sys.exit(runner.run_benchmarks(verbose=args.verbose))
 
 
 if __name__ == "__main__":
-    if CLICK_AVAILABLE:
-        main()
-    else:
-        main(
-            verbose="--verbose" in sys.argv or "-v" in sys.argv,
-            build="--build" in sys.argv or "-b" in sys.argv,
-        )
+    main()

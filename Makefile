@@ -109,8 +109,8 @@ gpu_benchmark: src/gpu_benchmark.c src/bench.h
 	$(CC) $(CFLAGS_BASE) -o $@ src/gpu_benchmark.c $(OPENCL_LDLIBS) $(CFLAGS_MATH)
 
 install-deps:
-	@echo "Installing Python dependencies..."
-	pip3 install --user rich click psutil || echo "Note: Install python3-pip if not available"
+	@echo "No extra Python packages are required."
+	@echo "python3 benchmark_runner.py draws the tables with the standard library."
 
 clean:
 	rm -f basic_benchmark vectorized_benchmark gpu_benchmark capabilities.json
@@ -120,6 +120,6 @@ help:
 	@echo "  all            - Build every benchmark this host can run"
 	@echo "  info           - Show build configuration"
 	@echo "  capabilities.json - Write the feature probe results"
-	@echo "  install-deps   - Install Python dependencies"
+	@echo "  install-deps   - Confirm that no extra Python packages are required"
 	@echo "  clean          - Remove built files"
 	@echo "  help           - Show this help"
