@@ -1,55 +1,76 @@
-# Makefile for FLOPS Benchmark Suite
-# Automatically detects available features and compiles appropriate benchmarks
+# Build the benchmarks this host can compile and run.
 
-CC = gcc
+CC ?= gcc
 CFLAGS_BASE = -O3 -Wall -Wextra
 CFLAGS_MATH = -lm
-LDFLAGS = 
+LDFLAGS =
 
-# Feature detection
-HAS_OPENMP := $(shell echo 'int main(){return 0;}' | $(CC) -fopenmp -x c - -o /tmp/test_openmp 2>/dev/null && echo 1 || echo 0)
-HAS_AVX2 := $(shell echo 'int main(){return 0;}' | $(CC) -mavx2 -x c - -o /tmp/test_avx2 2>/dev/null && echo 1 || echo 0)
-HAS_FMA := $(shell echo 'int main(){return 0;}' | $(CC) -mfma -x c - -o /tmp/test_fma 2>/dev/null && echo 1 || echo 0)
-HAS_OPENCL := $(shell echo 'int main(){return 0;}' | $(CC) -lOpenCL -x c - -o /tmp/test_opencl 2>/dev/null && echo 1 || echo 0)
-HAS_NATIVE := $(shell echo 'int main(){return 0;}' | $(CC) -march=native -x c - -o /tmp/test_native 2>/dev/null && echo 1 || echo 0)
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
 
-# Build flags based on detected features
+ifeq ($(UNAME_S),Darwin)
+OPENCL_LDLIBS := -framework OpenCL
+else
+OPENCL_LDLIBS := -lOpenCL
+endif
+
+# Compile $(1) with $(2). Echo 1 only when the binary also runs.
+define probe_run
+$(shell tmp=$$(mktemp); \
+	if $(CC) $(2) -o "$$tmp" $(1) >/dev/null 2>&1 && "$$tmp" >/dev/null 2>&1; then \
+		echo 1; \
+	else \
+		echo 0; \
+	fi; \
+	rm -f "$$tmp")
+endef
+
+define probe_compile
+$(shell tmp=$$(mktemp); \
+	if $(CC) $(2) -o "$$tmp" $(1) >/dev/null 2>&1; then echo 1; else echo 0; fi; \
+	rm -f "$$tmp")
+endef
+
+HAS_OPENMP := $(call probe_run,src/probes/openmp_probe.c,-O2 -fopenmp)
+HAS_NATIVE := $(call probe_compile,src/probes/native_probe.c,-O2 -march=native)
+
+ifeq ($(filter x86_64 amd64,$(UNAME_M)),)
+HAS_AVX_FMA := 0
+else
+HAS_AVX_FMA := $(call probe_run,src/probes/avx_fma_probe.c,-O2 -mavx2 -mfma)
+endif
+
+HAS_OPENCL := $(call probe_run,src/probes/opencl_probe.c,-O2 $(OPENCL_LDLIBS))
+
 CFLAGS = $(CFLAGS_BASE)
-
 ifeq ($(HAS_NATIVE),1)
-    CFLAGS += -march=native
+CFLAGS += -march=native
 endif
-
 ifeq ($(HAS_OPENMP),1)
-    CFLAGS += -fopenmp
-    LDFLAGS += -fopenmp
+CFLAGS += -fopenmp
+LDFLAGS += -fopenmp
+endif
+ifeq ($(HAS_AVX_FMA),1)
+CFLAGS += -mavx2 -mfma
 endif
 
-ifeq ($(HAS_AVX2),1)
-    CFLAGS += -mavx2
-endif
-
-ifeq ($(HAS_FMA),1)
-    CFLAGS += -mfma
-endif
-
-# Targets
 TARGETS = basic_benchmark
 ifeq ($(HAS_OPENMP),1)
-ifeq ($(HAS_AVX2),1)
-    TARGETS += vectorized_benchmark
+ifeq ($(HAS_AVX_FMA),1)
+TARGETS += vectorized_benchmark
 endif
 endif
-
 ifeq ($(HAS_OPENCL),1)
-    TARGETS += gpu_benchmark
+TARGETS += gpu_benchmark
 endif
 
-.PHONY: all clean info install-deps
+comma := ,
 
-all: info $(TARGETS)
+.PHONY: all clean info install-deps help capabilities.json
+
+all: info capabilities.json $(TARGETS)
 	@echo ""
-	@echo "🎉 Build complete! Available benchmarks:"
+	@echo "Build complete. Available benchmarks:"
 	@for target in $(TARGETS); do echo "  - $$target"; done
 	@echo ""
 	@echo "Run 'python3 benchmark_runner.py' to execute benchmarks"
@@ -57,48 +78,48 @@ all: info $(TARGETS)
 info:
 	@echo "=== Build Configuration ==="
 	@echo "Compiler: $(CC)"
-	@echo "OpenMP support: $(if $(filter 1,$(HAS_OPENMP)),✓ Available,✗ Not available)"
-	@echo "AVX2 support: $(if $(filter 1,$(HAS_AVX2)),✓ Available,✗ Not available)"
-	@echo "FMA support: $(if $(filter 1,$(HAS_FMA)),✓ Available,✗ Not available)"
-	@echo "OpenCL support: $(if $(filter 1,$(HAS_OPENCL)),✓ Available,✗ Not available)"
-	@echo "Native arch: $(if $(filter 1,$(HAS_NATIVE)),✓ Available,✗ Not available)"
+	@echo "Arch: $(UNAME_M)"
+	@echo "OpenMP support: $(if $(filter 1,$(HAS_OPENMP)),available,not available)"
+	@echo "AVX2/FMA runnable: $(if $(filter 1,$(HAS_AVX_FMA)),available,not available)"
+	@echo "OpenCL runnable: $(if $(filter 1,$(HAS_OPENCL)),available,not available)"
+	@echo "Native arch: $(if $(filter 1,$(HAS_NATIVE)),available,not available)"
 	@echo "CFLAGS: $(CFLAGS)"
 	@echo ""
 
-basic_benchmark: src/flops_benchmark.c
-	$(CC) $(CFLAGS_BASE) -o $@ $< $(CFLAGS_MATH)
+capabilities.json:
+	@printf '%s\n' \
+		'{' \
+		'  "cc": "$(CC)",' \
+		'  "openmp": $(HAS_OPENMP),' \
+		'  "avx2": $(HAS_AVX_FMA),' \
+		'  "fma": $(HAS_AVX_FMA),' \
+		'  "opencl": $(HAS_OPENCL),' \
+		'  "native": $(HAS_NATIVE),' \
+		'  "arch": "$(UNAME_M)",' \
+		'  "targets": [$(foreach target,$(TARGETS),"$(target)"$(if $(filter-out $(lastword $(TARGETS)),$(target)),$(comma)))]' \
+		'}' > $@
 
-vectorized_benchmark: src/vectorized_benchmark.c
-	$(CC) $(CFLAGS) -o $@ $< $(CFLAGS_MATH) $(LDFLAGS)
+basic_benchmark: src/flops_benchmark.c src/bench.h
+	$(CC) $(CFLAGS) -fno-tree-vectorize -o $@ src/flops_benchmark.c $(CFLAGS_MATH)
 
-gpu_benchmark: src/gpu_benchmark.c
-	$(CC) $(CFLAGS_BASE) -o $@ $< -lOpenCL
+vectorized_benchmark: src/vectorized_benchmark.c src/bench.h
+	$(CC) $(CFLAGS) -o $@ src/vectorized_benchmark.c $(CFLAGS_MATH) $(LDFLAGS)
 
-# Python dependencies (optional)
+gpu_benchmark: src/gpu_benchmark.c src/bench.h
+	$(CC) $(CFLAGS_BASE) -o $@ src/gpu_benchmark.c $(OPENCL_LDLIBS) $(CFLAGS_MATH)
+
 install-deps:
 	@echo "Installing Python dependencies..."
 	pip3 install --user rich click psutil || echo "Note: Install python3-pip if not available"
 
-# Create capabilities JSON for Python script
-capabilities.json: Makefile
-	@echo "Generating capabilities file..."
-	@echo '{' > $@
-	@echo '  "openmp": $(HAS_OPENMP),' >> $@
-	@echo '  "avx2": $(HAS_AVX2),' >> $@
-	@echo '  "fma": $(HAS_FMA),' >> $@
-	@echo '  "opencl": $(HAS_OPENCL),' >> $@
-	@echo '  "native": $(HAS_NATIVE),' >> $@
-	@echo '  "targets": [$(foreach target,$(TARGETS),"$(target)"$(if $(filter-out $(lastword $(TARGETS)),$(target)),$(comma)))]' >> $@
-	@echo '}' >> $@
-
 clean:
-	rm -f $(TARGETS) capabilities.json
-	rm -f /tmp/test_*
+	rm -f basic_benchmark vectorized_benchmark gpu_benchmark capabilities.json
 
 help:
 	@echo "Available targets:"
-	@echo "  all          - Build all available benchmarks"
-	@echo "  info         - Show build configuration"
-	@echo "  install-deps - Install Python dependencies"
-	@echo "  clean        - Remove built files"
-	@echo "  help         - Show this help"
+	@echo "  all            - Build every benchmark this host can run"
+	@echo "  info           - Show build configuration"
+	@echo "  capabilities.json - Write the feature probe results"
+	@echo "  install-deps   - Install Python dependencies"
+	@echo "  clean          - Remove built files"
+	@echo "  help           - Show this help"
